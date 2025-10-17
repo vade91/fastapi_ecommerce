@@ -6,6 +6,8 @@ from app.schemas import Product as ProductSchema, ProductCreate
 from app.models.categories import Category as CategoryModel
 from app.models.products import Product as ProductModel
 from app.db_depends import get_async_db
+from app.models.users import User as UserModel
+from app.auth import get_current_seller
 
 router = APIRouter(prefix='/products', tags=['products'])
 
@@ -17,22 +19,24 @@ async def all_products(db: AsyncSession = Depends(get_async_db)):
     return result.all()
 
 
-@router.post('/', response_model=ProductSchema, status_code=status.HTTP_201_CREATED)
-async def create_product(product: ProductCreate, db: AsyncSession = Depends(get_async_db)):
+@router.post("/", response_model=ProductSchema, status_code=status.HTTP_201_CREATED)
+async def create_product(
+    product: ProductCreate,
+    db: AsyncSession = Depends(get_async_db),
+    current_user: UserModel = Depends(get_current_seller)
+):
     """
-    Создаёт новый товар.
+    Создаёт новый товар, привязанный к текущему продавцу (только для 'seller').
     """
-    stmt = select(CategoryModel).where(CategoryModel.id == product.category_id)
-    product_category = await db.scalars(stmt)
-    product_category = product_category.first()
-
-    if not product_category:
-        raise HTTPException(status_code=400, detail="Category not found")
-
-    db_product = ProductModel(**product.model_dump())
+    category_result = await db.scalars(
+        select(CategoryModel).where(CategoryModel.id == product.category_id, CategoryModel.is_active == True)
+    )
+    if not category_result.first():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
+    db_product = ProductModel(**product.model_dump(), seller_id=current_user.id)
     db.add(db_product)
     await db.commit()
-    await db.refresh(db_product)
+    await db.refresh(db_product)  # Для получения id и is_active из базы
     return db_product
 
 
@@ -67,53 +71,55 @@ async def product_detail(product_id: int, db:AsyncSession = Depends(get_async_db
 
     return result
 
-@router.put('/products/{product_id}', response_model=ProductSchema)
+@router.put("/{product_id}", response_model=ProductSchema)
 async def update_product(
-        product_id: int,
-        product: ProductCreate,
-        db:AsyncSession = Depends(get_async_db),
+    product_id: int,
+    product: ProductCreate,
+    db: AsyncSession = Depends(get_async_db),
+    current_user: UserModel = Depends(get_current_seller)
 ):
-
-    stmt = select(ProductModel).where(
-        ProductModel.id == product_id,
-        ProductModel.is_active == True,
-    )
-
-    result = await db.scalars(stmt)
-    result = result.first()
-    if not result:
-        raise HTTPException(status_code=404, detail="Product not found")
-
-    product_category_stmt = select(CategoryModel).where(
-        ProductModel.category_id == product.category_id
-    )
-    product_category = await db.scalars(product_category_stmt)
-    product_category = product_category.first()
-
-    if not product_category:
-        raise HTTPException(status_code=400, detail="Category not found")
-
-    await db.execute(
-        update(ProductModel)
-        .where(ProductModel.id == product_id)
-        .values(**product.model_dump())
-    )
-    await db.commit()
-    await db.refresh(result)
-    return result
-
-
-@router.delete('/products/{product_id}')
-async def delete_product(product_id: int, db: AsyncSession = Depends(get_async_db)):
-    db_product_stmt = select(ProductModel).where(ProductModel.id == product_id)
-    db_product = await db.scalars(db_product_stmt)
-    db_product = db_product.first()
-
+    """
+    Обновляет товар, если он принадлежит текущему продавцу (только для 'seller').
+    """
+    result = await db.scalars(select(ProductModel).where(ProductModel.id == product_id))
+    db_product = result.first()
     if not db_product:
-        raise HTTPException(status_code=404, detail="Product not found")
-
-    db_product.is_active = False
-    await db.execute(update(ProductModel).where(ProductModel.id == product_id).values(is_active=False))
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
+    if db_product.seller_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only update your own products")
+    category_result = await db.scalars(
+        select(CategoryModel).where(CategoryModel.id == product.category_id, CategoryModel.is_active == True)
+    )
+    if not category_result.first():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
+    await db.execute(
+        update(ProductModel).where(ProductModel.id == product_id).values(**product.model_dump())
+    )
     await db.commit()
+    await db.refresh(db_product)  # Для консистентности данных
+    return db_product
 
-    return {"status": "success", "message": "Product marked as inactive"}
+
+@router.delete("/{product_id}", response_model=ProductSchema)
+async def delete_product(
+    product_id: int,
+    db: AsyncSession = Depends(get_async_db),
+    current_user: UserModel = Depends(get_current_seller)
+):
+    """
+    Выполняет мягкое удаление товара, если он принадлежит текущему продавцу (только для 'seller').
+    """
+    result = await db.scalars(
+        select(ProductModel).where(ProductModel.id == product_id, ProductModel.is_active == True)
+    )
+    product = result.first()
+    if not product:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found or inactive")
+    if product.seller_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only delete your own products")
+    await db.execute(
+        update(ProductModel).where(ProductModel.id == product_id).values(is_active=False)
+    )
+    await db.commit()
+    await db.refresh(product)  # Для возврата is_active = False
+    return product
