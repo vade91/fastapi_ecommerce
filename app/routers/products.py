@@ -1,12 +1,14 @@
-from fastapi import APIRouter, HTTPException, status, Depends
+from fastapi import APIRouter, HTTPException, status, Depends, Path
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Annotated
 
-from app.schemas import Product as ProductSchema, ProductCreate
+from app.schemas import Product as ProductSchema, ProductCreate, Review as ReviewSchema
 from app.models.categories import Category as CategoryModel
 from app.models.products import Product as ProductModel
 from app.db_depends import get_async_db
 from app.models.users import User as UserModel
+from app.models.reviews import Review as ReviewModel
 from app.auth import get_current_seller
 
 router = APIRouter(prefix='/products', tags=['products'])
@@ -57,7 +59,7 @@ async def product_by_category(category_id: int, db: AsyncSession = Depends(get_a
     return product.all()
 
 
-@router.get('/products/{product_id}', response_model=ProductSchema)
+@router.get('/{product_id}', response_model=ProductSchema)
 async def product_detail(product_id: int, db:AsyncSession = Depends(get_async_db)):
     stmt = select(ProductModel).where(
         ProductModel.id == product_id,
@@ -123,3 +125,32 @@ async def delete_product(
     await db.commit()
     await db.refresh(product)  # Для возврата is_active = False
     return product
+
+@router.get('/{product_id}/reviews', response_model=list[ReviewSchema])
+async def get_product_reviews(
+        product_id: Annotated[int, Path(..., gt=0, description='Id of product')],
+        db: AsyncSession = Depends(get_async_db)
+):
+    """
+    Получить отзывы продукта
+    """
+    # Проверка существования продукта
+    prod_stmt = select(ProductModel).where(
+        ProductModel.id == product_id,
+        ProductModel.is_active == True
+    )
+
+    db_prod = await db.scalars(prod_stmt)
+    if not db_prod.first():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail='Product not found or inactive'
+        )
+
+    stmt = select(ReviewModel).where(
+        ReviewModel.product_id == product_id,
+        ReviewModel.is_active == True
+    )
+
+    result = await db.scalars(stmt)
+    return result.all()

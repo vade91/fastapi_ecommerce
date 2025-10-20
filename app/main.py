@@ -1,5 +1,5 @@
 from fastapi import FastAPI
-from app.routers import categories, products, users
+from app.routers import categories, products, users, reviews
 import uvicorn
 
 app = FastAPI(echo=True)
@@ -12,6 +12,7 @@ async def welcome() -> dict:
 app.include_router(categories.router)
 app.include_router(products.router)
 app.include_router(users.router)
+app.include_router(reviews.router)
 
 
 if __name__ == '__main__':
